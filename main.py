@@ -4,6 +4,9 @@ import sys
 from datetime import datetime, date
 from collections import namedtuple
 
+from dotenv import load_dotenv
+load_dotenv()
+
 import yaml
 from jinja2 import Environment, FileSystemLoader, select_autoescape, StrictUndefined
 import requests
@@ -20,12 +23,36 @@ def log(*args, **kwargs):
 SUPPLY_CODE = 3
 
 Period = namedtuple('Period', 'year month')
-FakturoidAuth = namedtuple('FakturoidAuth', 'slug email apikey')
+FakturoidAuth = namedtuple('FakturoidAuth', 'slug email client_id client_secret')
 
 
-def get_all_invoices_for(period: Period, auth: FakturoidAuth):
-    url = f'https://app.fakturoid.cz/api/v2/accounts/{auth.slug}/invoices.json'
-    r = requests.get(url, auth=HTTPBasicAuth(auth.email, auth.apikey))
+def get_access_token(auth: FakturoidAuth):
+    """Get OAuth 2.0 access token using Client Credentials Flow"""
+    url = 'https://app.fakturoid.cz/api/v3/oauth/token.json'
+    headers = {
+        'User-Agent': f'SouhrnneHlaseni ({auth.email})',
+        'Content-Type': 'application/json',
+        'Accept': 'application/json'
+    }
+    data = {'grant_type': 'client_credentials'}
+    r = requests.post(url, headers=headers, json=data,
+                      auth=HTTPBasicAuth(auth.client_id, auth.client_secret))
+    if r.status_code != 200:
+        log(f'OAuth error: {r.status_code} - {r.text}')
+        sys.exit(1)
+    return r.json()['access_token']
+
+
+def get_all_invoices_for(period: Period, auth: FakturoidAuth, access_token: str):
+    url = f'https://app.fakturoid.cz/api/v3/accounts/{auth.slug}/invoices.json'
+    headers = {
+        'User-Agent': f'SouhrnneHlaseni ({auth.email})',
+        'Authorization': f'Bearer {access_token}'
+    }
+    r = requests.get(url, headers=headers)
+    if r.status_code != 200:
+        log(f'API error: {r.status_code} - {r.text}')
+        sys.exit(1)
     invoices_all = r.json()
 
     def has_relevant_supply_code(invoice):
@@ -87,18 +114,21 @@ def generate_report(period: Period, report_lines, static_details):
 @click.command()
 @click.option('--year', help='Year when invoices were issued', required=True, type=int)
 @click.option('--month', help='Month when invoices were issued', required=True, type=int)
-@click.option('--fakturoid-api-key', help='Your Fakturoid API key', required=True, type=str)
+@click.option('--fakturoid-client-id', help='Your Fakturoid OAuth Client ID', required=True, type=str)
+@click.option('--fakturoid-client-secret', help='Your Fakturoid OAuth Client Secret', required=True, type=str)
 @click.option('--fakturoid-email', help='Your Fakturoid email', required=True, type=str)
 @click.option('--fakturoid-slug', help='Your Fakturoid slug', required=True, type=str)
 @click.option('--path-to-static-details', help='Path to an .ini file with your static details', required=True,
               type=click.Path(exists=True))
-def main(year, month, fakturoid_api_key, fakturoid_email, fakturoid_slug, path_to_static_details):
+def main(year, month, fakturoid_client_id, fakturoid_client_secret, fakturoid_email, fakturoid_slug, path_to_static_details):
     period = Period(year=year, month=month)
     auth = FakturoidAuth(
         slug=fakturoid_slug,
         email=fakturoid_email,
-        apikey=fakturoid_api_key)
-    invoices = get_all_invoices_for(period, auth)
+        client_id=fakturoid_client_id,
+        client_secret=fakturoid_client_secret)
+    access_token = get_access_token(auth)
+    invoices = get_all_invoices_for(period, auth, access_token)
     if len(invoices) == 0:
         print('No invoices found, quitting', file=sys.stderr)
         sys.exit(1)
